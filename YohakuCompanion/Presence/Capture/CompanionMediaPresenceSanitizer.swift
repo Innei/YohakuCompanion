@@ -2,10 +2,12 @@ import Foundation
 
 enum CompanionMediaKindResolver {
     private static let knownMusicPlayers: Set<String> = [
+        "com.anhoder.musicfox",
         "com.apple.Music",
         "com.netease.163music",
         "com.spotify.client",
         "com.tencent.QQMusicMac",
+        "dev.egoist.music",
     ]
 
     static func kind(applicationIdentifier: String?) -> CompanionMediaKind {
