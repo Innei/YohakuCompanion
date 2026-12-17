@@ -85,6 +85,15 @@ final class JXAMediaInfoProvider: MediaInfoProvider, @unchecked Sendable {
       }
     }
 
+    function hasNonEmptyData(value) {
+      if (isNil(value)) return false
+      try {
+        return Number(value.length) > 0
+      } catch (_) {
+        return false
+      }
+    }
+
     function artworkData(artwork) {
       if (isNil(artwork)) return null
       try {
@@ -109,7 +118,8 @@ final class JXAMediaInfoProvider: MediaInfoProvider, @unchecked Sendable {
       source,
       playing,
       activityDate,
-      artwork
+      artwork,
+      processIdentifier
     ) {
       const playbackRate = numericValue(
         infoValue(info, "kMRMediaRemoteNowPlayingInfoPlaybackRate")
@@ -127,6 +137,7 @@ final class JXAMediaInfoProvider: MediaInfoProvider, @unchecked Sendable {
         elapsedTime: infoValue(info, "kMRMediaRemoteNowPlayingInfoElapsedTime"),
         playbackRate: playbackRate,
         playing: playing === null ? playbackRate !== null && playbackRate > 0 : playing,
+        processIdentifier: processIdentifier === undefined ? null : processIdentifier,
         source: source,
         timestamp: infoDateSeconds(
           info,
@@ -200,19 +211,87 @@ final class JXAMediaInfoProvider: MediaInfoProvider, @unchecked Sendable {
       const parentBundleIdentifier = !isNil(client)
         ? unwrap(client.parentApplicationBundleIdentifier)
         : null
-      const bundleIdentifier = parentBundleIdentifier ||
+      const rawBundleIdentifier = parentBundleIdentifier ||
         (!isNil(client) ? unwrap(client.bundleIdentifier) : null)
-
-      candidates.push(
-        snapshot(
-          info,
-          bundleIdentifier,
-          "global",
-          Boolean(MRNowPlayingRequest.localIsPlaying),
-          infoDateSeconds(info, "kMRMediaRemoteNowPlayingInfoTimestamp"),
-          null
-        )
+      const serviceIdentifier = infoValue(
+        info,
+        "kMRMediaRemoteNowPlayingInfoServiceIdentifier"
       )
+      // Unbundled CLI binaries (such as go-musicfox) are registered by
+      // mediaremoted under the generic "a.out" bundle identifier while still
+      // advertising their real reverse-DNS service identifier in Now Playing.
+      const bundleIdentifier =
+        rawBundleIdentifier && rawBundleIdentifier !== "a.out"
+          ? rawBundleIdentifier
+          : (serviceIdentifier || rawBundleIdentifier)
+      const globalProcessIdentifier = !isNil(client)
+        ? numericValue(client.processIdentifier)
+        : null
+      const globalPlaying = Boolean(MRNowPlayingRequest.localIsPlaying)
+      const globalHasMedia = !isNil(info) && (
+        Boolean(infoValue(info, "kMRMediaRemoteNowPlayingInfoTitle")) ||
+        globalPlaying
+      )
+      const globalHasInlineArtwork = !isNil(info) &&
+        hasNonEmptyData(
+          info.objectForKey("kMRMediaRemoteNowPlayingInfoArtworkData")
+        )
+      const globalCoveredBySupported = Boolean(
+        bundleIdentifier && bundleIdentifiers.includes(bundleIdentifier)
+      )
+
+      const globalArtworkState = {
+        artwork: null,
+        completed: true
+      }
+
+      // Players that publish artwork lazily via MPMediaItemArtwork leave
+      // kMRMediaRemoteNowPlayingInfoArtworkData empty in the global snapshot.
+      // Request the artwork on the active local player path in parallel so
+      // players outside supportedBundleIdentifiers (including CLI players)
+      // still supply covers.
+      if (
+        !isNil(playerPath) &&
+        globalHasMedia &&
+        !globalHasInlineArtwork &&
+        !globalCoveredBySupported
+      ) {
+        try {
+          const globalRequest = MRNowPlayingRequest.alloc.initWithPlayerPath(
+            playerPath
+          )
+          if (globalRequest.respondsToSelector(artworkSelector)) {
+            globalArtworkState.completed = false
+            const globalArtworkCallback = ObjC.block(
+              ["void", ["id", "id"]],
+              function(nowPlayingArtwork, _) {
+                globalArtworkState.completed = true
+                globalArtworkState.artwork = isNil(nowPlayingArtwork)
+                  ? null
+                  : nowPlayingArtwork
+              }
+            )
+            const globalArtworkBridge = materializeNativeBlock(
+              globalArtworkCallback
+            )
+            keepAlive.push(
+              playerPath,
+              globalRequest,
+              globalArtworkCallback,
+              globalArtworkBridge.holder,
+              globalArtworkBridge.block
+            )
+            $.objc_msgSend(
+              globalRequest,
+              artworkSelector,
+              globalArtworkBridge.block,
+              null
+            )
+          }
+        } catch (_) {
+          globalArtworkState.completed = true
+        }
+      }
 
       for (const supportedBundleIdentifier of bundleIdentifiers) {
         const state = {
@@ -332,12 +411,15 @@ final class JXAMediaInfoProvider: MediaInfoProvider, @unchecked Sendable {
 
       const deadline = $.NSDate.dateWithTimeIntervalSinceNow(1.25)
       while (
-        states.some(
-          state =>
-            !state.infoCompleted ||
-            !state.isPlayingCompleted ||
-            !state.dateCompleted ||
-            !state.artworkCompleted
+        (
+          !globalArtworkState.completed ||
+          states.some(
+            state =>
+              !state.infoCompleted ||
+              !state.isPlayingCompleted ||
+              !state.dateCompleted ||
+              !state.artworkCompleted
+          )
         ) &&
         Number(deadline.timeIntervalSinceNow) > 0
       ) {
@@ -345,6 +427,18 @@ final class JXAMediaInfoProvider: MediaInfoProvider, @unchecked Sendable {
           $.NSDate.dateWithTimeIntervalSinceNow(0.02)
         )
       }
+
+      candidates.push(
+        snapshot(
+          info,
+          bundleIdentifier,
+          "global",
+          globalPlaying,
+          infoDateSeconds(info, "kMRMediaRemoteNowPlayingInfoTimestamp"),
+          globalArtworkState.artwork,
+          globalProcessIdentifier
+        )
+      )
 
       // Once the player-scoped API has accepted a request, never revive a
       // stale playbackRate when its callback fails to arrive by the deadline.
@@ -535,9 +629,16 @@ final class JXAMediaInfoProvider: MediaInfoProvider, @unchecked Sendable {
     }
 
     let bundleIdentifier = nonEmptyString(dictionary["bundleIdentifier"])
-    let runningApplication = bundleIdentifier.flatMap {
-      NSRunningApplication.runningApplications(withBundleIdentifier: $0).first
-    }
+    let processIdentifier = processIdentifierValue(dictionary["processIdentifier"])
+    let runningApplication =
+      bundleIdentifier.flatMap {
+        NSRunningApplication.runningApplications(withBundleIdentifier: $0).first
+      }
+      ?? (source == .globalFallback
+        ? processIdentifier.flatMap {
+          NSRunningApplication(processIdentifier: pid_t($0))
+        }
+        : nil)
 
     // Player-scoped MediaRemote records can outlive the application process.
     // Such stale metadata must not suppress a legitimate browser fallback.
@@ -613,6 +714,13 @@ final class JXAMediaInfoProvider: MediaInfoProvider, @unchecked Sendable {
 
     guard let number, number.isFinite, number >= 0 else { return nil }
     return number
+  }
+
+  private func processIdentifierValue(_ value: Any?) -> Int? {
+    guard let number = numberValue(value), number > 0, number <= Double(pid_t.max) else {
+      return nil
+    }
+    return Int(number)
   }
 
   private func emitIfChanged(_ info: MediaInfo?, generation: UInt64) {

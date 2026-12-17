@@ -426,6 +426,7 @@ class DiscordReporterExtension: ReporterExtension {
 
     private static func dynamicSmallImageKey(for mediaProcessName: String?) -> String? {
         guard let name = mediaProcessName?.lowercased(), !name.isEmpty else { return nil }
+        if name.contains("musicfox") { return nil }
         // Keep specific names before generic "music"; Dictionary iteration order
         // previously made YouTube Music nondeterministically use the Apple key.
         let mappings: [(String, String)] = [
@@ -461,6 +462,7 @@ class DiscordReporterExtension: ReporterExtension {
             ("qqmusic", "QQ 音乐"),
             ("qq 音乐", "QQ 音乐"),
             ("spotify", "Spotify"),
+            ("musicfox", "musicfox"),
             ("itunes", "Apple Music"),
             ("music", "Apple Music"),
             ("vlc", "VLC"),
