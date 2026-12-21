@@ -59,10 +59,13 @@ actor UserDefaultsCompanionSequencePersistence: CompanionSequencePersistence {
 }
 
 actor CompanionPresenceSequencer {
+    private static let reservationBlockSize = 64
+
     private let deviceID: String
     private let persistence: any CompanionSequencePersistence
     private let pairingNextSequence: Int
     private var nextSequence: Int?
+    private var durableLimit = 0
     private var mutationSlotIsOccupied = false
     private var mutationSlotWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -86,11 +89,18 @@ actor CompanionPresenceSequencer {
             throw CompanionSequenceError.exhausted
         }
 
-        let following = current + 1
-        // Persistence is the linearization point. A crash after this write may
-        // create a legal gap, but can never reuse the reserved sequence.
-        try await persistence.storeNextSequence(following, for: deviceID)
-        nextSequence = following
+        // Persistence is the linearization point: a sequence is only handed out
+        // below the durable limit. A restart resumes at that limit, which may
+        // create a legal gap but can never reuse a reserved sequence.
+        if current >= durableLimit {
+            let limit = min(
+                current + Self.reservationBlockSize,
+                CompanionProtocolV2.maximumSafeInteger
+            )
+            try await persistence.storeNextSequence(limit, for: deviceID)
+            durableLimit = limit
+        }
+        nextSequence = current + 1
         return current
     }
 
@@ -107,7 +117,10 @@ actor CompanionPresenceSequencer {
         let current = try await resolvedNextSequence()
         let reconciled = max(current, acceptedSequence + 1)
         guard reconciled != current else { return }
-        try await persistence.storeNextSequence(reconciled, for: deviceID)
+        if reconciled > durableLimit {
+            try await persistence.storeNextSequence(reconciled, for: deviceID)
+            durableLimit = reconciled
+        }
         nextSequence = reconciled
     }
 
@@ -118,6 +131,7 @@ actor CompanionPresenceSequencer {
 
         try await persistence.removeSequence(for: deviceID)
         nextSequence = nil
+        durableLimit = 0
     }
 
     private func resolvedNextSequence() async throws -> Int {

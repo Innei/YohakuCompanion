@@ -652,14 +652,33 @@ private struct CompanionProtocolV2Harness {
             return values.sorted()
         }
         try expect(values == Array(20..<32), "concurrent reservations reused or skipped a sequence")
-        let persisted = await persistence.loadNextSequence(for: deviceID)
-        try expect(persisted == 32, "next sequence was not persisted before completion")
+        let persisted = await persistence.loadNextSequence(for: deviceID) ?? 0
+        try expect(persisted >= 32, "a reserved sequence was not covered by durable state")
+        let writes = await persistence.storeCount
+        try expect(writes == 1, "nearby reservations did not share one durable write")
 
-        try await sequencer.reconcile(acceptedSequence: 50)
+        let restarted = CompanionPresenceSequencer(
+            deviceID: deviceID,
+            pairingNextSequence: 20,
+            persistence: persistence
+        )
+        let firstAfterRestart = try await restarted.reserve()
+        try expect(firstAfterRestart >= 32, "a restart reused a reserved sequence")
+
+        try await sequencer.reconcile(acceptedSequence: 5_000)
         let afterReconcile = try await sequencer.reserve()
-        try expect(afterReconcile == 51, "server accepted sequence was not reconciled")
-        let reconciledPersisted = await persistence.loadNextSequence(for: deviceID)
-        try expect(reconciledPersisted == 52, "reconciled sequence was not persisted")
+        try expect(afterReconcile == 5_001, "server accepted sequence was not reconciled")
+        let reconciledPersisted = await persistence.loadNextSequence(for: deviceID) ?? 0
+        try expect(reconciledPersisted >= 5_002, "reconciled sequence was not persisted")
+
+        let nearLimit = CompanionProtocolV2.maximumSafeInteger - 2
+        try await sequencer.reconcile(acceptedSequence: nearLimit - 1)
+        let last = [try await sequencer.reserve(), try await sequencer.reserve()]
+        try expect(last == [nearLimit, nearLimit + 1], "the final sequences were not usable")
+        do {
+            _ = try await sequencer.reserve()
+            throw HarnessFailure.assertion("an exhausted sequence was reserved")
+        } catch CompanionSequenceError.exhausted {}
     }
 
     @MainActor
@@ -1048,16 +1067,20 @@ private struct CompanionProtocolV2Harness {
         }
 
         let mutations = await transport.recordedMutations()
+        let sequences = mutations.map(\.sequence)
         try expect(
-            mutations.map(\.sequence) == [100, 101],
+            sequences.count == 2 && sequences[0] == 100 && sequences[1] > 100,
             "a timed-out queued clear reused a sequence after restart"
         )
         try expect(
             mutations.allSatisfy { !$0.path.hasSuffix("/presence/clear") },
             "a timed-out queued clear reached the transport after cancellation"
         )
-        let nextSequence = await persistence.loadNextSequence(for: deviceID)
-        try expect(nextSequence == 102, "restart did not retain the monotonic sequence")
+        let nextSequence = await persistence.loadNextSequence(for: deviceID) ?? 0
+        try expect(
+            nextSequence > sequences[1],
+            "restart did not retain the monotonic sequence"
+        )
     }
 
     private static func verifiesSchemaRejectionForcesCapabilityRefresh() throws {
@@ -1200,6 +1223,7 @@ private struct CompanionProtocolV2Harness {
 
 private actor InMemorySequencePersistence: CompanionSequencePersistence {
     private var values: [String: Int] = [:]
+    private(set) var storeCount = 0
 
     func loadNextSequence(for deviceID: String) -> Int? {
         values[deviceID]
@@ -1207,6 +1231,7 @@ private actor InMemorySequencePersistence: CompanionSequencePersistence {
 
     func storeNextSequence(_ sequence: Int, for deviceID: String) {
         values[deviceID] = sequence
+        storeCount += 1
     }
 
     func removeSequence(for deviceID: String) {

@@ -192,7 +192,7 @@ flowchart LR
   REPORT --> BRIDGES["Slack / Discord / legacy MixSpace"]
 ```
 
-The mapper owns finite-number checks, seconds-to-millisecond conversion, explicit nullable encoding, field limits, activity-key validation, and HTTPS asset-host allowlisting. The transport owns payload size, endpoint safety, and Authorization header construction. The ordered writer reserves sequence durably before sending and uses a serialized send slot so heartbeat, media, and lifecycle operations cannot race.
+The mapper owns finite-number checks, seconds-to-millisecond conversion, explicit nullable encoding, field limits, activity-key validation, and HTTPS asset-host allowlisting. The transport owns payload size, endpoint safety, and Authorization header construction. The ordered writer reserves sequences durably in blocks of 64 before sending, so a restart may skip numbers but never reuses one, and uses a serialized send slot so heartbeat, media, and lifecycle operations cannot race.
 
 An ambiguous transport failure is retried once with the same encoded logical request. A repeated request therefore retains its sequence and request ID; a new sequence is never allocated merely because the first HTTP response was lost.
 
