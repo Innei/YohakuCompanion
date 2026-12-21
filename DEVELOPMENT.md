@@ -290,6 +290,38 @@ It verifies child reuse and replacement at the response limit, that a response
 arriving after a timeout never answers a later request, recovery after the child
 exits, prompt interruption by `stop()`, and responses larger than the pipe buffer.
 
+## Report history storage
+
+```bash
+xcrun swiftc -strict-concurrency=complete \
+  YohakuCompanion/Core/Database/Database.swift \
+  YohakuCompanion/Core/Database/DataStore.swift \
+  YohakuCompanion/Core/Database/SuppressedReportRegistry.swift \
+  YohakuCompanion/Models/IconModel.swift \
+  YohakuCompanion/Models/ReportModel.swift \
+  YohakuCompanion/Presence/Domain/SyncEventModels.swift \
+  YohakuCompanion/Presence/Domain/PresenceUIModels.swift \
+  YohakuCompanion/Core/Structs/FocusedWindowInfo.swift \
+  YohakuCompanion/Core/MediaInfoManager/MediaInfo.swift \
+  scripts/test_report_history_storage.swift \
+  -o /tmp/test_report_history_storage
+
+/tmp/test_report_history_storage
+```
+
+It verifies in a temporary store that SwiftData persistent history stays bounded without losing reports, and that unpublished reports stay hidden across restarts, migration from UserDefaults, and an unwritable registry file.
+
+Window-title changes are reported only after they settle:
+
+```bash
+xcrun swiftc -warnings-as-errors -strict-concurrency=complete \
+  YohakuCompanion/Core/Utilities/SettledAction.swift \
+  scripts/test_settled_action.swift \
+  -o /tmp/test_settled_action
+
+/tmp/test_settled_action
+```
+
 ## Settings mutations
 
 Integration saves, imports, reset, and erase operations share `SettingsMutationCoordinator`. New mutation paths must use this coordinator so that a stale editor cannot reintroduce data after maintenance completes.

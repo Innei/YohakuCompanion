@@ -24,6 +24,9 @@ final class ApplicationMonitor {
   private var accessibilityObserverIdentity: UInt?
   private var observedApplicationElement: AXUIElement?
   private var observedWindowElement: AXUIElement?
+  // Terminal titles can animate several times per second. The send interval
+  // still reports the latest title while it keeps changing.
+  private let titleChange = SettledAction(delay: .seconds(1))
   private var didRequestAccessibilityPermission = false
   private var didPresentPermissionExplanation = false
 
@@ -34,6 +37,10 @@ final class ApplicationMonitor {
 
   func isAccessibilityEnabled() -> Bool {
     AXIsProcessTrusted()
+  }
+
+  private var canReadWindowTitle: Bool {
+    PreferencesDataModel.shareWindowTitles.value && isAccessibilityEnabled()
   }
 
   /// Requests Accessibility only from an explicit user action, such as the
@@ -114,7 +121,8 @@ final class ApplicationMonitor {
   }
 
   /// Returns the frontmost process identity without showing permission UI.
-  /// Accessibility permission gates only the focused-window title.
+  /// The title additionally requires the Window Titles setting and
+  /// Accessibility permission.
   func getFocusedWindowInfo() -> FocusedWindowInfo? {
     guard let application = NSWorkspace.shared.frontmostApplication else { return nil }
 
@@ -124,7 +132,7 @@ final class ApplicationMonitor {
     // Process identity is available through NSWorkspace without
     // Accessibility permission. Only the window title is capability-gated.
     let title =
-      isAccessibilityEnabled()
+      canReadWindowTitle
       ? getWindowTitle(forPID: application.processIdentifier)
       : nil
 
@@ -187,9 +195,12 @@ final class ApplicationMonitor {
       }
     }
 
-    if isAccessibilityEnabled() {
-      attachAccessibilityObserverToFrontmostApplication()
-    }
+    attachAccessibilityObserverToFrontmostApplication()
+  }
+
+  func windowTitleSettingDidChange() {
+    guard workspaceActivationObserver != nil else { return }
+    attachAccessibilityObserverToFrontmostApplication()
   }
 
   func stopWindowFocusMonitoring() {
@@ -211,13 +222,14 @@ final class ApplicationMonitor {
   }
 
   private func emitFocusedWindowChange() {
+    titleChange.cancel()
     guard let windowInfo = getFocusedWindowInfo() else { return }
     onWindowFocusChanged?(windowInfo)
   }
 
   private func attachAccessibilityObserverToFrontmostApplication() {
     detachAccessibilityObserver()
-    guard isAccessibilityEnabled() else { return }
+    guard canReadWindowTitle else { return }
 
     guard let application = NSWorkspace.shared.frontmostApplication else { return }
     let applicationIdentifier = application.bundleIdentifier ?? ""
@@ -295,6 +307,7 @@ final class ApplicationMonitor {
   }
 
   private func detachAccessibilityObserver() {
+    titleChange.cancel()
     guard let observer = accessibilityObserver else {
       accessibilityObserverIdentity = nil
       observedApplicationElement = nil
@@ -328,8 +341,12 @@ final class ApplicationMonitor {
       guard monitor.accessibilityObserverIdentity == observerIdentity else { return }
       if focusedWindowChanged {
         monitor.refreshObservedWindow()
+        monitor.emitFocusedWindowChange()
+      } else {
+        monitor.titleChange.schedule {
+          monitor.emitFocusedWindowChange()
+        }
       }
-      monitor.emitFocusedWindowChange()
     }
   }
 }

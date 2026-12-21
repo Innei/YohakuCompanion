@@ -1311,6 +1311,7 @@ extension Reporter {
 			}
 		}
 		let d5 = preferences.shareWindowTitles.skip(1).subscribe { [weak self] _ in
+			ApplicationMonitor.shared.windowTitleSettingDidChange()
 			guard let self, preferences.reportingAllowed,
 				preferences.enabledTypes.value.types.contains(.process)
 			else { return }
