@@ -32,68 +32,6 @@ struct IconValue: Sendable {
     var updatedAt: Date
 }
 
-/// Thread-safe ownership of the durable History suppression set.
-///
-/// Publication must be synchronous at the caller's generation gate: an actor
-/// hop between checking the generation and removing suppression would reopen a
-/// privacy-stale visibility race. The lock therefore protects only this small
-/// set and its UserDefaults representation; all SwiftData access remains actor
-/// isolated below.
-private final class SuppressedReportRegistry: @unchecked Sendable {
-    private let lock = NSLock()
-    private let defaults: UserDefaults
-    private let defaultsKey: String
-    private var reportIDs: Set<UUID>
-
-    init(defaults: UserDefaults, defaultsKey: String) {
-        self.defaults = defaults
-        self.defaultsKey = defaultsKey
-        let storedIDs = defaults.stringArray(forKey: defaultsKey) ?? []
-        reportIDs = Set(storedIDs.compactMap(UUID.init(uuidString:)))
-    }
-
-    func snapshot() -> Set<UUID> {
-        lock.lock()
-        defer { lock.unlock() }
-        return reportIDs
-    }
-
-    @discardableResult
-    func insert(_ id: UUID) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        let wasInserted = reportIDs.insert(id).inserted
-        if wasInserted {
-            persistLocked()
-        }
-        return wasInserted
-    }
-
-    @discardableResult
-    func remove(_ id: UUID) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard reportIDs.remove(id) != nil else { return false }
-        persistLocked()
-        return true
-    }
-
-    func removeAll() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !reportIDs.isEmpty else { return }
-        reportIDs.removeAll()
-        persistLocked()
-    }
-
-    private func persistLocked() {
-        defaults.set(
-            reportIDs.map(\.uuidString).sorted(),
-            forKey: defaultsKey
-        )
-    }
-}
-
 // Centralized store that is the only place allowed to touch SwiftData
 actor DataStore {
     static let shared = DataStore()
@@ -102,12 +40,18 @@ actor DataStore {
     private let maxReportCount = 5000
     private static let suppressedReportIDsDefaultsKey =
         "privacyStaleSyncEventIDsPendingDeletion"
+    // SwiftData records every insert and delete in a persistent history that this
+    // app never reads and that the framework never trims.
+    private static let reportsBetweenHistoryPurges = 500
+    private var reportsSinceHistoryPurge = 0
     // Every new report enters this registry before its database write. History
     // remains fail-closed until Reporter explicitly publishes the staged row.
     private nonisolated let suppressedReports: SuppressedReportRegistry
 
     private init() {
         suppressedReports = SuppressedReportRegistry(
+            fileURL: try? Database.directoryURL()
+                .appendingPathComponent("suppressed-reports.v1.json"),
             defaults: .standard,
             defaultsKey: Self.suppressedReportIDsDefaultsKey
         )
@@ -117,6 +61,18 @@ actor DataStore {
     func initialize() async throws {
         try await Database.shared.initialize()
         await retrySuppressedReportDeletions()
+        // The first purge of an old store can take several seconds, so startup
+        // must not wait for it.
+        Task(priority: .utility) { await purgePersistentHistory() }
+    }
+
+    private func purgePersistentHistory() async {
+        reportsSinceHistoryPurge = 0
+        do {
+            try await Database.shared.purgePersistentHistory()
+        } catch {
+            NSLog("Failed to purge persistent history: \(error.localizedDescription)")
+        }
     }
 
     // MARK: - Icons
@@ -223,6 +179,11 @@ actor DataStore {
 
         // Check and cleanup if database is too large
         await cleanupOldRecordsIfNeeded()
+
+        reportsSinceHistoryPurge += 1
+        if reportsSinceHistoryPurge >= Self.reportsBetweenHistoryPurges {
+            await purgePersistentHistory()
+        }
     }
 
     /// Completes the two-phase commit by making a staged row visible.

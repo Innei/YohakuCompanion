@@ -175,7 +175,7 @@ This avoids a SwiftData schema migration while preserving legacy-format rows cre
 
 They do not contain raw capture objects, bundle identifiers, credentials, endpoints, request bodies, authorization headers, response bodies, icons, or artwork.
 
-Legacy integration arrays are adapted lazily. Recorded destinations are `Succeeded`; unrecorded current destinations are `Unknown`. A legacy `S3` entry becomes `Legacy Asset Result`. History is capped at 5,000 rows with oldest-first deletion.
+Legacy integration arrays are adapted lazily. Recorded destinations are `Succeeded`; unrecorded current destinations are `Unknown`. A legacy `S3` entry becomes `Legacy Asset Result`. History is capped at 5,000 rows with oldest-first deletion. SwiftData also logs every insert and delete in a persistent history that the application never reads; `DataStore` purges it after launch and after every 500 saved rows so the store stays proportional to the retained rows.
 
 ## Yohaku Companion Protocol Boundary
 

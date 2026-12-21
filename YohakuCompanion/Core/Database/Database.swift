@@ -28,22 +28,27 @@ actor Database {
         return ModelContext(container)
     }
 
-    func initialize() async throws {
-        // Ensure we don't initialize multiple times
-        guard modelContainer == nil else { return }
-
-        // Set up default location in Application Support directory
-        let fileManager = FileManager.default
+    static func directoryURL() throws -> URL {
         guard
-            let appSupportURL = fileManager.urls(
+            let appSupportURL = FileManager.default.urls(
                 for: .applicationSupportDirectory, in: .userDomainMask
             ).first,
             let bundleID = Bundle.main.bundleIdentifier
         else {
             throw DatabaseError.invalidConfiguration
         }
+        return appSupportURL.appendingPathComponent(bundleID)
+    }
 
-        let directoryURL = appSupportURL.appendingPathComponent(bundleID)
+    func initialize() async throws {
+        guard modelContainer == nil else { return }
+        try open(in: Self.directoryURL())
+    }
+
+    func open(in directoryURL: URL) throws {
+        // Ensure we don't initialize multiple times
+        guard modelContainer == nil else { return }
+
         let fileURL = directoryURL.appendingPathComponent("db.store")
 
         debugPrint("Database location: \(fileURL)")
@@ -52,11 +57,15 @@ actor Database {
         let schema = Schema([ReportModel.self, IconModel.self])
 
         // Create directory if needed
-        try fileManager.createDirectory(
+        try FileManager.default.createDirectory(
             at: directoryURL, withIntermediateDirectories: true, attributes: nil)
 
         // Create ModelConfiguration
-        let configuration = ModelConfiguration(bundleID, schema: schema, url: fileURL)
+        let configuration = ModelConfiguration(
+            directoryURL.lastPathComponent,
+            schema: schema,
+            url: fileURL
+        )
 
         // Create ModelContainer with migration plan
         do {
@@ -88,6 +97,15 @@ actor Database {
         // races between independent SwiftData contexts.
         let context = ModelContext(container)
         return try operation(context)
+    }
+
+    // Runs outside the actor so a long first purge does not block History reads.
+    nonisolated func purgePersistentHistory() async throws {
+        guard let container = await modelContainer else {
+            throw DatabaseError.contextUnavailable
+        }
+        let context = ModelContext(container)
+        try context.deleteHistory(HistoryDescriptor<DefaultHistoryTransaction>())
     }
 
     func saveMainContext() async throws {
