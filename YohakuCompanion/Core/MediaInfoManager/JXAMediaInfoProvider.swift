@@ -4,14 +4,16 @@
 import AppKit
 import Foundation
 
-/// Reads the system Now Playing state through an Apple-signed `osascript`
-/// process. The queried MediaRemote classes are private API, but this path does
+/// Reads the system Now Playing state through one long-lived, Apple-signed
+/// `osascript` process. Launching a process per poll registers a new
+/// mediaremoted client every second, which makes cfprefsd write to disk each
+/// time. The queried MediaRemote classes are private API, but this path does
 /// not require the private mediaremoted client entitlement introduced in 15.4.
 final class JXAMediaInfoProvider: MediaInfoProvider, @unchecked Sendable {
   private enum FetchError: Error {
     case launchFailed
     case timedOut
-    case processFailed(Int32, String)
+    case processTerminated
     case incompleteResponse
     case invalidOutput
   }
@@ -148,7 +150,7 @@ final class JXAMediaInfoProvider: MediaInfoProvider, @unchecked Sendable {
       }
     }
 
-    function run(bundleIdentifiers) {
+    function query(bundleIdentifiers) {
       const framework = $.NSBundle.bundleWithPath(
         "/System/Library/PrivateFrameworks/MediaRemote.framework"
       )
@@ -381,7 +383,26 @@ final class JXAMediaInfoProvider: MediaInfoProvider, @unchecked Sendable {
         )
       })
     }
+
+    function run(bundleIdentifiers) {
+      const input = $.NSFileHandle.fileHandleWithStandardInput
+      const output = $.NSFileHandle.fileHandleWithStandardOutput
+      while (Number(input.availableData.length) > 0) {
+        const response = query(bundleIdentifiers) + "\n"
+        output.writeData($(response).dataUsingEncoding($.NSUTF8StringEncoding))
+      }
+    }
     """#
+
+  // JavaScriptObjC retains roughly 30 KB per lookup, so the helper is replaced
+  // about every five minutes at the default poll interval.
+  private static let maximumLookupsPerHelper = 300
+
+  private let helper = PersistentScriptProcess(
+    executableURL: URL(fileURLWithPath: "/usr/bin/osascript"),
+    arguments: ["-l", "JavaScript", "-e", script, "--"] + supportedBundleIdentifiers,
+    maximumResponses: maximumLookupsPerHelper
+  )
 
   private let pollQueue = DispatchQueue(label: "media-info.jxa.poll", qos: .utility)
   private let executionGate = DispatchSemaphore(value: 1)
@@ -444,6 +465,7 @@ final class JXAMediaInfoProvider: MediaInfoProvider, @unchecked Sendable {
 
     timer?.setEventHandler {}
     timer?.cancel()
+    helper.stop()
   }
 
   func fetchMediaInfo(timeout: TimeInterval) -> MediaInfoFetchResult {
@@ -474,6 +496,7 @@ final class JXAMediaInfoProvider: MediaInfoProvider, @unchecked Sendable {
       return .failure(.timedOut)
     }
     defer { executionGate.signal() }
+    defer { stopHelperIfIdle() }
 
     stateLock.lock()
     let selectionGeneration = monitoringGeneration
@@ -483,22 +506,14 @@ final class JXAMediaInfoProvider: MediaInfoProvider, @unchecked Sendable {
     let remaining = timeout - elapsed
     guard remaining > 0 else { return .failure(.timedOut) }
 
-    switch ExternalProcessRunner.run(
-      executableURL: URL(fileURLWithPath: "/usr/bin/osascript"),
-      arguments: ["-l", "JavaScript", "-e", Self.script, "--"]
-        + Self.supportedBundleIdentifiers,
-      timeout: remaining
-    ) {
+    switch helper.request(timeout: remaining) {
     case .launchFailed:
       return .failure(.launchFailed)
     case .timedOut:
       return .failure(.timedOut)
-    case .completed(let status, let output, let errorData):
-      guard status == 0 else {
-        let message = String(data: errorData, encoding: .utf8) ?? ""
-        return .failure(.processFailed(status, message))
-      }
-
+    case .terminated:
+      return .failure(.processTerminated)
+    case .completed(let output):
       guard
         let json = try? JSONSerialization.jsonObject(with: output),
         let root = json as? [String: Any],
@@ -520,6 +535,13 @@ final class JXAMediaInfoProvider: MediaInfoProvider, @unchecked Sendable {
 
       return .success(selected)
     }
+  }
+
+  private func stopHelperIfIdle() {
+    stateLock.lock()
+    let isIdle = !isMonitoring
+    stateLock.unlock()
+    if isIdle { helper.stop() }
   }
 
   private func makeCandidate(from dictionary: [String: Any]) -> MediaSessionCandidate? {

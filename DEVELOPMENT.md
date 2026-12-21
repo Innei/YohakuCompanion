@@ -261,6 +261,7 @@ GUI session:
 xcrun swiftc -warnings-as-errors -strict-concurrency=complete \
   YohakuCompanion/Core/MediaInfoManager/MediaInfo.swift \
   YohakuCompanion/Core/MediaInfoManager/MediaInfoProvider.swift \
+  YohakuCompanion/Core/MediaInfoManager/PersistentScriptProcess.swift \
   YohakuCompanion/Core/MediaInfoManager/JXAMediaInfoProvider.swift \
   scripts/test_media_remote_runtime.swift \
   -o /tmp/test_media_remote_runtime
@@ -270,7 +271,24 @@ xcrun swiftc -warnings-as-errors -strict-concurrency=complete \
 
 It performs two complete player-scoped lookups so scalar callback ABI failures,
 subprocess crashes, and incomplete MediaRemote responses fail the smoke test
-instead of being mistaken for an authoritative no-media result.
+instead of being mistaken for an authoritative no-media result. It then monitors
+for five seconds and fails if more than one `osascript` helper is launched or if
+the helper survives `stopMonitoring()`. Playback may be active or paused.
+
+The helper's process contract has its own harness and needs no GUI session:
+
+```bash
+xcrun swiftc -warnings-as-errors -strict-concurrency=complete \
+  YohakuCompanion/Core/MediaInfoManager/PersistentScriptProcess.swift \
+  scripts/test_persistent_script_process.swift \
+  -o /tmp/test_persistent_script_process
+
+/tmp/test_persistent_script_process
+```
+
+It verifies child reuse and replacement at the response limit, that a response
+arriving after a timeout never answers a later request, recovery after the child
+exits, prompt interruption by `stop()`, and responses larger than the pipe buffer.
 
 ## Settings mutations
 
